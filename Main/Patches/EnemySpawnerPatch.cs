@@ -30,10 +30,22 @@ public class EnemySpawnerPatch
 	    // dawn save captured a tiny value (e.g. 8) and Retry Day wiped the team's accumulated economy.
 	    // Saving GlobalData.Internal.Balance makes save and restore symmetric and removes the mirror
 	    // dependency. (Host-only field, but it is also valid/zero on clients whose save we never restore.)
-	    var balance = GlobalData.Internal.Balance;
+	    // The dawn save runs while the day's income is still in flight: buildings' CoinSpawners have not
+	    // emitted every coin yet and spawned coins are still flying to a player. Vanilla saves
+	    // PlayerInteraction.TrueBalance (balance + TagManager.coins + CoinSpawner.AllCoinsLeftToBeSpawned)
+	    // for that reason; without the same pending terms Retry Day loses that day's income.
+	    var pendingCoins = 0;
+	    var pendingCores = 0;
+	    if (TagManager.instance)
+	    {
+		    pendingCoins = TagManager.instance.coins.Count + CoinSpawner.AllCoinsLeftToBeSpawned;
+		    pendingCores = TagManager.instance.energyCores.Count + EnergyCoreSpawner.AllAllEnergyCoresLeftToBeSpawned;
+	    }
+
+	    var balance = GlobalData.Internal.Balance + pendingCoins;
 	    MatchSaveLoadHandler.SaveValue(guid, "mpSharedBalance", balance);
-	    MatchSaveLoadHandler.SaveValue(guid, "mpSharedEnergyCores", GlobalData.Internal.EnergyCores);
-	    Plugin.Log.LogInfo($"[GoldDiag] saved mpSharedBalance={balance} wave={self.Wavenumber}");
+	    MatchSaveLoadHandler.SaveValue(guid, "mpSharedEnergyCores", GlobalData.Internal.EnergyCores + pendingCores);
+	    Plugin.Log.LogInfo($"[GoldDiag] saved mpSharedBalance={balance} (pending coins {pendingCoins}) wave={self.Wavenumber}");
     }
 
     private static void OnLoad(On.EnemySpawner.orig_OnLoad original, EnemySpawner self, string guid)
@@ -203,6 +215,30 @@ public class EnemySpawnerPatch
 		return randomPointOnSpawnLine;
     }
 
+    internal static bool IsSceneActivation(Spawn self)
+    {
+	    return self.enemyPrefab != null && self.enemyPrefab.GetComponentInChildren<TaggedObject>() == null;
+    }
+
+    // Vanilla's TaggedObject-less branch of Spawn.Update: activate the scene object and finish the spawn, with no
+    // position roll, coins or buffs. Runs on every peer from the host's packet so the activation happens together.
+    // The host-assigned Identifier puts the activated boss under HpSync, so its death is the host's, not one per peer.
+    private static void ActivateSceneEnemy(Spawn self, ushort id)
+    {
+	    self.enemyPrefab.SetActive(true);
+	    var hp = self.enemyPrefab.GetComponentInChildren<Hp>();
+	    var tagged = hp != null ? hp.GetComponent<TaggedObject>() : null;
+	    if (tagged != null
+	        && tagged.Tags.Contains(TagManager.ETag.EnemyOwned)
+	        && hp.GetComponent<Identifier>() == null)
+	    {
+		    hp.gameObject.AddComponent<Identifier>().SetIdentity(IdentifierType.Enemy, id);
+	    }
+
+	    Plugin.Log.LogInfo($"Activated scene enemy '{self.enemyPrefab.name}' (identified: {hp != null && hp.GetComponent<Identifier>() != null})");
+	    Traverse.Create(self).Field<bool>("finished").Value = true;
+    }
+
     private static void UpdateSpawn(Spawn self, int waveNumber, int spawnIndex)
     {
 	    var finished = Traverse.Create(self).Field<bool>("finished");
@@ -219,7 +255,12 @@ public class EnemySpawnerPatch
 		}
 
 		waitBeforeNextSpawn.Value = self.interval;
-		var randomPointOnSpawnLine = RollSpawnPosition(self);
+		// Scene-placed enemies (Moorweg's Elara the Vile) sit inactive in the level, so GetComponentInChildren
+		// finds no TaggedObject; vanilla Spawn.Update then only activates the object and finishes the spawn.
+		// Rolling a position here threw every frame, the wave never finished and the night never ended.
+		var randomPointOnSpawnLine = IsSceneActivation(self)
+			? self.enemyPrefab.transform.position
+			: RollSpawnPosition(self);
 
 		var coins = 0;
 		var spawnedUnits = Traverse.Create(self).Field<int>("spawnedUnits");
@@ -253,6 +294,12 @@ public class EnemySpawnerPatch
     // Spawn.Update: 1 for Ghostqueen, the private wave's difficultyMulti for KeyframedBoss).
     public static void SpawnEnemy(Spawn self, float difficultyMulti, Vector3 position, ushort id, int coins, bool elite)
     {
+		if (IsSceneActivation(self))
+		{
+			ActivateSceneEnemy(self, id);
+			return;
+		}
+
 		GameObject gameObject;
 		if (self.spawnLine == self.enemyPrefab.transform)
 		{
