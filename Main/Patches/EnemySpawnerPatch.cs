@@ -291,7 +291,10 @@ public class EnemySpawnerPatch
 		}
 
 		GameObject gameObject;
-		if (self.spawnLine == self.enemyPrefab.transform)
+		// Vanilla's test for an enemy placed in the level (activate it in place). Checking spawnLine == own transform
+		// missed bosses whose spawn line is a child (Freifort's Iron Castle, Sturmklamm's Eldermoles): an inactive
+		// clone was instantiated instead, the wave counted it as spawned and the final night ended in instant victory.
+		if (self.enemyPrefab.scene.isLoaded)
 		{
 			gameObject = self.enemyPrefab;
 			gameObject.SetActive(true);
